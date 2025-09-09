@@ -9,9 +9,12 @@ import numpy as np
 import google.generativeai as genai
 import functions_framework
 from flask import jsonify, make_response, request
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Configure Gemini AI
-API_KEY = os.getenv("GEMINI_API_KEY", "your_gemini_api_key_here")
+API_KEY = os.getenv("GEMINI_API_KEY")
 
 genai.configure(api_key=API_KEY)
 MODEL_NAME = "gemini-1.5-flash"
