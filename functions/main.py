@@ -53,8 +53,19 @@ def clean_extracted_text(raw_text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
-def extract_json_from_text(extracted_text: str) -> str:
-    cleaned_text = clean_extracted_text(extracted_text)
+def strip_code_block(raw_str: str) -> str:
+    return re.sub(r"```json|```", "", raw_str).strip()
+
+def safe_json_loads(s: str) -> dict:
+
+    try:
+        return json.loads(s)
+    except Exception as e:
+        logging.warning(f"Failed to parse AI JSON: {e}")
+        return {"raw_ai_response": s, "parsing_error": str(e)}
+
+def extract_json_from_text(text: str) -> dict:
+    cleaned_text = clean_extracted_text(text)
     model = genai.GenerativeModel(MODEL_NAME)
     # Clean prompt
     prompt = f"""
