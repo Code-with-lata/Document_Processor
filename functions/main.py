@@ -3,49 +3,52 @@ import json
 import re
 import tempfile
 import pdfplumber
+import logging
 from PIL import Image
-import easyocr
 import numpy as np
-import google.generativeai as genai
+import easyocr
 import functions_framework
-from flask import jsonify, make_response, request
 from dotenv import load_dotenv
+from flask import jsonify, make_response, request
+import google.generativeai as genai
 
+logging.basicConfig(level=logging.INFO)
+
+# Load environment variables
 load_dotenv()
-
-# Configure Gemini AI
-API_KEY = os.getenv("GEMINI_API_KEY", "your_gemini_api_key_here")
+API_KEY = os.getenv("GEMINI_API_KEY")
+if not API_KEY:
+    raise RuntimeError("GEMINI_API_KEY not set")
 
 genai.configure(api_key=API_KEY)
 MODEL_NAME = "gemini-1.5-flash"
 
-# Initialize OCR reader
-ocr_reader = easyocr.Reader(['en'], gpu=False)
+# Initialize OCR
+ocr_reader = easyocr.Reader(['en'], gpu=False) 
 
 def extract_text_from_file(file_path: str) -> str:
+    """Extract text from PDF or Image using OCR if needed."""
     text = ""
     if file_path.lower().endswith(".pdf"):
         with pdfplumber.open(file_path) as pdf:
             for page in pdf.pages:
                 page_text = page.extract_text()
-
-                if page_text:  # PDF has digital text layer
+                if page_text:
                     text += page_text + "\n"
                 else:
-                    # PDF page is scanned → convert to image then OCR
                     pil_image = page.to_image(resolution=150).original
                     np_image = np.array(pil_image)
                     ocr_results = ocr_reader.readtext(np_image, detail=1)
                     text += " ".join([t for _, t, _ in ocr_results])
     else:
-        # Handle Image (jpg, png, jpeg)
         image = Image.open(file_path)
-        np_image = np.array(image) 
+        np_image = np.array(image)
         ocr_results = ocr_reader.readtext(np_image, detail=1)
         text += " ".join([t for _, t, _ in ocr_results])
     return text.strip()
 
 def clean_extracted_text(raw_text: str) -> str:
+    """Clean text for AI processing."""
     text = re.sub(r"[^a-zA-Z0-9:/\-\s]", " ", raw_text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
@@ -66,7 +69,7 @@ def extract_json_from_text(extracted_text: str) -> str:
         3. If the input is plain text:
             - Single word:
                 - If it is a name → extracted_data = {{"name": "<input>"}}
-                - If it is a action word → extracted_data = {{"action": "<input>", "description": "User requested to initiate <input> action."}}
+                - If it is an action word → extracted_data = {{"action": "<input>", "description": "User requested to initiate <input> action."}}
                 - If it is a greeting → extracted_data = {{"action": "<input>", "description": "User greeted the system with '<input>'."}}
                 - Else → extracted_data = {{"message": "<input>"}}
             - Phrase/sentence → extracted_data = {{"message": "<input>"}}
@@ -91,68 +94,80 @@ def extract_json_from_text(extracted_text: str) -> str:
         \"\"\"{cleaned_text}\"\"\"
     """
 
-    response = model.generate_content([prompt])
-    return response.text.strip() if response and response.text else "{}"
-
+    try:
+        model = genai.GenerativeModel(MODEL_NAME)
+        response = model.generate_content([prompt])
+        return response.text.strip() if response and response.text else '{"error": "No response from AI"}'
+    except Exception as e:
+        logging.error(f"AI generation error: {e}")
+        return json.dumps({"error": str(e)})
+    
 def cors(response):
+    """Add CORS headers to the response."""
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return response
 
+# ------------------ Cloud Function ------------------
+
 @functions_framework.http
-def process_document(request):
-    # CORS preflight
+def process(request):
+    # Handle CORS preflight
     if request.method == "OPTIONS":
-        headers = {
+        return ("", 204, {
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type",
-        }
-        return ("", 204, headers)
-        
+        })
+    
+    logging.info("Received request for processing")
+    
     try:
         extracted_text = ""
-        # ---------- 1. File upload ----------
+
+        # Handle file upload
         if request.files:
             f = next(iter(request.files.values()))
             suffix = os.path.splitext(f.filename)[1]
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 f.save(tmp.name)
-                temp_path = tmp.name 
+                temp_path = tmp.name
                 try:
                     extracted_text = extract_text_from_file(temp_path)
                 finally:
-                    if os.path.exists(temp_path):
-                        try:
-                            os.remove(temp_path)  # safe delete
-                        except PermissionError:
-                            pass    # cleanup temp file
-        # ---------- 2. JSON input ----------
-        if not extracted_text and request.is_json:
+                    try:
+                        os.remove(temp_path)
+                    except Exception as e:
+                        logging.warning(f"Temp file deletion failed: {e}")
+
+        #  Handle JSON input with "text" key
+        elif request.is_json:
             data = request.get_json(silent=True)
             if data and "text" in data:
-                extracted_text = data["text"] 
-        # ---------- 3. Plain text input ----------
-        if not extracted_text:
+                extracted_text = data["text"]
+
+        #  Handle plain text input
+        else:
             raw_text = request.data.decode("utf-8").strip()
             if raw_text:
                 extracted_text = raw_text
-        
-        # ---------- 4. No input ----------
+
+        #  No input provided
         if not extracted_text:
             return cors(jsonify({"error": "No input provided"})), 400
-    
-        # ---------- 5. Call AI ----------
+
+        #  Call AI to extract JSON
         json_result = extract_json_from_text(extracted_text)
 
-        # Try parsing AI response as JSON
+        # Try parsing AI response
         try:
             result = json.loads(json_result)
         except Exception:
             result = {"raw_ai_response": json_result}
 
         return cors(jsonify(result))
-    
+
     except Exception as e:
-            return cors(make_response(jsonify({"error": str(e)}), 500))
+        logging.error(f"Processing error: {e}")
+        return cors(make_response(jsonify({"error": str(e)}), 500))
