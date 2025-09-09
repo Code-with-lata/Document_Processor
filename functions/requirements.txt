@@ -1,1 +1,9 @@
-firebase_functions~=0.1.0
+functions-framework==3.5.0
+flask==3.0.3
+pdfplumber==0.11.4
+Pillow==10.4.0
+easyocr==1.7.2
+numpy==1.26.4
+google-generativeai==0.7.2
+torch==2.2.2
+torchvision==0.17.2
